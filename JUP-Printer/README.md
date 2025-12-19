@@ -2,6 +2,8 @@
 
 A fast backtesting system for JUPUSDT perpetual strategies derived from Pine Script indicators (quad-stochastic extremes, divergence variants, scaling ladders, ATR trailing exits, etc.).
 
+**🚀 Quick Start:** See [QUICK_START.md](QUICK_START.md) for common command examples and workflows.
+
 ## Features
 
 - **Fast Data Ingestion**: Load and process Binance bulk format 1-minute candle ZIP files
@@ -9,6 +11,10 @@ A fast backtesting system for JUPUSDT perpetual strategies derived from Pine Scr
 - **Flexible Backtest Engine**: Support for long/short, market/limit orders, fees, trailing stops
 - **Multiple Strategy Types**: Quad-stoch, scaling ladders, divergence confirmation
 - **Parameter Search**: Random search baseline (successive halving and Optuna coming soon)
+- **Time Period Filtering**: Test on 1m, 2m, 3m, 6m, or full dataset
+- **Leverage Support**: Test strategies with 1x-10x leverage
+- **Position Sizing**: Max position size constraints and scaling strategies
+- **Enhanced CLI**: Preset configurations and easy-to-use command interface
 
 ## Installation
 

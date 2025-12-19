@@ -104,11 +104,14 @@ def main():
         df_features = load_cached_features(features_path)
     else:
         print(f"\nComputing and caching features...")
-        print("This may take a few minutes...")
+        print("This may take 5-10 minutes for extended feature set...")
+        print("(Computing wide range of indicators for maximum backtest speed)")
         df_features = compute_and_cache_features(
             df, 
             features_path,
-            compute_divergence=True  # Pre-compute divergence for faster backtests
+            compute_divergence=True,  # Pre-compute divergence for faster backtests
+            extended_stoch=True,  # Compute wide range of stochastic lengths
+            extended_atr=True  # Compute wide range of ATR lengths
         )
     
     print(f"\n✓ Features computed/loaded: {len(df_features):,} rows, {len(df_features.columns)} columns")

@@ -69,15 +69,26 @@ def quad_stoch_atr_trail_strategy(
     quad_overbought = (stoch1 > overbought and stoch2 > overbought and 
                        stoch3 > overbought and stoch4 > overbought)
     
+    # Optional initial position size
+    initial_position_size_usd = params.get('initial_position_size_usd', None)
+    
     # Enter long on quad oversold
     if quad_oversold:
-        engine._enter_long(row['close'], row.name)
+        engine._enter_long(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
         # Initialize trailing stop
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
     
     # Enter short on quad overbought
     elif quad_overbought:
-        engine._enter_short(row['close'], row.name)
+        engine._enter_short(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
         # Initialize trailing stop
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
 
