@@ -196,17 +196,30 @@ class BacktestEngine:
         if self.position.side != PositionSide.FLAT:
             return False
         
+        # Validate price (must be positive and above minimum threshold to prevent overflow)
+        if price <= 1e-10 or not np.isfinite(price):
+            return False
+        
         # Determine position size
         if position_size_usd is not None:
             # Use specified USD amount
             notional = position_size_usd * self.leverage
+            if not np.isfinite(notional) or notional <= 0:
+                return False
             quantity = notional / price
         elif quantity is None:
             # Use all available capital with leverage
             available = self.capital * self.leverage
             fee = self._calculate_fee(available)
             notional = available - fee
+            if not np.isfinite(notional) or notional <= 0:
+                return False
+            # Check if division would overflow before computing
+            if notional > 1e100 or price < 1e-10:
+                return False
             quantity = notional / price
+            if not np.isfinite(quantity) or quantity <= 0:
+                return False
         else:
             notional = quantity * price
         
@@ -215,14 +228,21 @@ class BacktestEngine:
             max_notional = self.max_position_size * self.leverage
             if notional > max_notional:
                 notional = max_notional
-                quantity = notional / price
+                # Use safe division to prevent overflow
+                quantity = np.divide(notional, price, out=np.zeros(1), where=price>0)[0]
+                if not np.isfinite(quantity) or quantity <= 0:
+                    return False
+        
+        # Validate quantity
+        if not np.isfinite(quantity) or quantity <= 0:
+            return False
         
         # Check if we have enough capital (considering leverage)
         required_capital = notional / self.leverage
         fee = self._calculate_fee(notional)
         total_cost = required_capital + fee
         
-        if total_cost > self.capital:
+        if total_cost > self.capital or not np.isfinite(total_cost):
             return False
         
         self.position.side = PositionSide.LONG
@@ -254,17 +274,30 @@ class BacktestEngine:
         if self.position.side != PositionSide.FLAT:
             return False
         
+        # Validate price (must be positive and above minimum threshold to prevent overflow)
+        if price <= 1e-10 or not np.isfinite(price):
+            return False
+        
         # Determine position size
         if position_size_usd is not None:
             # Use specified USD amount
             notional = position_size_usd * self.leverage
+            if not np.isfinite(notional) or notional <= 0:
+                return False
             quantity = notional / price
         elif quantity is None:
             # Use all available capital with leverage
             available = self.capital * self.leverage
             fee = self._calculate_fee(available)
             notional = available - fee
+            if not np.isfinite(notional) or notional <= 0:
+                return False
+            # Check if division would overflow before computing
+            if notional > 1e100 or price < 1e-10:
+                return False
             quantity = notional / price
+            if not np.isfinite(quantity) or quantity <= 0:
+                return False
         else:
             notional = quantity * price
         
@@ -273,12 +306,19 @@ class BacktestEngine:
             max_notional = self.max_position_size * self.leverage
             if notional > max_notional:
                 notional = max_notional
-                quantity = notional / price
+                # Use safe division to prevent overflow
+                quantity = np.divide(notional, price, out=np.zeros(1), where=price>0)[0]
+                if not np.isfinite(quantity) or quantity <= 0:
+                    return False
+        
+        # Validate quantity
+        if not np.isfinite(quantity) or quantity <= 0:
+            return False
         
         # Check if we have enough capital (considering leverage)
         fee = self._calculate_fee(notional)
         
-        if fee > self.capital:
+        if fee > self.capital or not np.isfinite(fee):
             return False
         
         self.position.side = PositionSide.SHORT
@@ -308,6 +348,12 @@ class BacktestEngine:
         if self.position.side != PositionSide.LONG:
             return False
         
+        # Validate price and position values
+        if price <= 0 or not np.isfinite(price):
+            return False
+        if not np.isfinite(self.position.initial_position_size) or self.position.initial_position_size <= 0:
+            return False
+        
         # Calculate quantity based on scale multiplier if not provided
         if quantity is None:
             # Calculate size: each scale is scale_multiplier times the previous scale size
@@ -315,10 +361,18 @@ class BacktestEngine:
             # Scale 2: initial_size * scale_multiplier^2
             # etc.
             scale_size_usd = self.position.initial_position_size * (scale_multiplier ** (self.position.scale_count + 1))
+            if not np.isfinite(scale_size_usd) or scale_size_usd <= 0:
+                return False
             notional = scale_size_usd * self.leverage
+            if not np.isfinite(notional) or notional <= 0:
+                return False
             quantity = notional / price
         else:
             notional = quantity * price
+        
+        # Validate quantity
+        if not np.isfinite(quantity) or quantity <= 0:
+            return False
         
         # Apply max position size constraint
         current_notional = self.position.quantity * price
@@ -326,10 +380,12 @@ class BacktestEngine:
             max_total_notional = self.max_position_size * self.leverage
             if current_notional + notional > max_total_notional:
                 max_additional = max_total_notional - current_notional
-                if max_additional <= 0:
+                if max_additional <= 0 or not np.isfinite(max_additional):
                     return False
                 notional = max_additional
                 quantity = notional / price
+                if not np.isfinite(quantity) or quantity <= 0:
+                    return False
         
         # Check capital
         required_capital = notional / self.leverage
@@ -367,14 +423,28 @@ class BacktestEngine:
         if self.position.side != PositionSide.SHORT:
             return False
         
+        # Validate price and position values
+        if price <= 0 or not np.isfinite(price):
+            return False
+        if not np.isfinite(self.position.initial_position_size) or self.position.initial_position_size <= 0:
+            return False
+        
         # Calculate quantity based on scale multiplier if not provided
         if quantity is None:
             # Calculate size: each scale is scale_multiplier times the previous scale size
             scale_size_usd = self.position.initial_position_size * (scale_multiplier ** (self.position.scale_count + 1))
+            if not np.isfinite(scale_size_usd) or scale_size_usd <= 0:
+                return False
             notional = scale_size_usd * self.leverage
+            if not np.isfinite(notional) or notional <= 0:
+                return False
             quantity = notional / price
         else:
             notional = quantity * price
+        
+        # Validate quantity
+        if not np.isfinite(quantity) or quantity <= 0:
+            return False
         
         # Apply max position size constraint
         current_notional = self.position.quantity * price
@@ -382,10 +452,12 @@ class BacktestEngine:
             max_total_notional = self.max_position_size * self.leverage
             if current_notional + notional > max_total_notional:
                 max_additional = max_total_notional - current_notional
-                if max_additional <= 0:
+                if max_additional <= 0 or not np.isfinite(max_additional):
                     return False
                 notional = max_additional
                 quantity = notional / price
+                if not np.isfinite(quantity) or quantity <= 0:
+                    return False
         
         # Check capital (shorts only pay fees)
         fee = self._calculate_fee(notional)
@@ -409,24 +481,49 @@ class BacktestEngine:
         if self.position.side == PositionSide.FLAT:
             return False
         
+        # Validate inputs
+        if price <= 0 or not np.isfinite(price):
+            return False
+        if not np.isfinite(self.position.quantity) or self.position.quantity <= 0:
+            return False
+        if not np.isfinite(self.position.entry_price) or self.position.entry_price <= 0:
+            return False
+        
         notional = self.position.quantity * price
+        if not np.isfinite(notional):
+            return False
+        
         fee = self._calculate_fee(notional)
+        if not np.isfinite(fee):
+            return False
         
         if self.position.side == PositionSide.LONG:
             # Long exit: sell
             proceeds = notional - fee
+            if not np.isfinite(proceeds):
+                return False
             # Add back the leveraged capital we used
             self.capital += proceeds + (self.position.quantity * self.position.entry_price / self.leverage)
             pnl = proceeds - (self.position.quantity * self.position.entry_price)
         else:  # SHORT
             # Short exit: buy back
             cost = notional + fee
+            if not np.isfinite(cost):
+                return False
             # For shorts, we get back the initial capital we put up
             initial_capital_used = (self.position.quantity * self.position.entry_price) / self.leverage
             self.capital += initial_capital_used - cost
             pnl = (self.position.quantity * self.position.entry_price) - cost
         
-        pnl_pct = (pnl / (self.position.quantity * self.position.entry_price)) * 100
+        # Validate PnL before calculating percentage
+        if not np.isfinite(pnl):
+            return False
+        
+        entry_cost = self.position.quantity * self.position.entry_price
+        if entry_cost > 0:
+            pnl_pct = (pnl / entry_cost) * 100
+        else:
+            pnl_pct = 0.0
         
         # Record trade
         trade = Trade(
@@ -655,18 +752,30 @@ class BacktestEngine:
             # Update equity curve (accounting for leverage)
             current_equity = self.capital
             if self.position.side != PositionSide.FLAT:
-                if self.position.side == PositionSide.LONG:
-                    # Long: current value of position + remaining capital
-                    position_value = self.position.quantity * self.data_close[idx]
-                    initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
-                    unrealized_pnl = (position_value - (self.position.quantity * self.position.entry_price)) * self.leverage
-                    current_equity += initial_cost + unrealized_pnl
-                else:  # SHORT
-                    # Short: profit/loss from price movement + remaining capital
-                    initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
-                    unrealized_pnl = (self.position.quantity * (self.position.entry_price - self.data_close[idx])) * self.leverage
-                    current_equity += initial_cost + unrealized_pnl
-            self.equity_curve[idx] = current_equity
+                # Validate position values
+                if (np.isfinite(self.position.quantity) and self.position.quantity > 0 and
+                    np.isfinite(self.position.entry_price) and self.position.entry_price > 0 and
+                    np.isfinite(self.data_close[idx]) and self.data_close[idx] > 0):
+                    
+                    if self.position.side == PositionSide.LONG:
+                        # Long: current value of position + remaining capital
+                        position_value = self.position.quantity * self.data_close[idx]
+                        initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                        unrealized_pnl = (position_value - (self.position.quantity * self.position.entry_price)) * self.leverage
+                        if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
+                            current_equity += initial_cost + unrealized_pnl
+                    else:  # SHORT
+                        # Short: profit/loss from price movement + remaining capital
+                        initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                        unrealized_pnl = (self.position.quantity * (self.position.entry_price - self.data_close[idx])) * self.leverage
+                        if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
+                            current_equity += initial_cost + unrealized_pnl
+            
+            # Ensure equity is finite
+            if np.isfinite(current_equity):
+                self.equity_curve[idx] = current_equity
+            else:
+                self.equity_curve[idx] = self.capital  # Fallback to capital only
             
             # Check for exits first (stops)
             exit_reason = self._check_stops(self.data_high[idx], self.data_low[idx], timestamp)
@@ -709,9 +818,13 @@ class BacktestEngine:
             
             # Sharpe ratio (simplified, using returns)
             if len(equity_series) > 1:
-                returns = equity_series.pct_change().dropna()
-                if len(returns) > 0 and returns.std() > 0:
-                    result.sharpe_ratio = (returns.mean() / returns.std()) * np.sqrt(252 * 24 * 60)  # Annualized
+                # Fix FutureWarning: use fill_method=None explicitly
+                returns = equity_series.pct_change(fill_method=None).dropna()
+                if len(returns) > 0:
+                    # Filter out infinite and NaN values
+                    returns = returns[np.isfinite(returns)]
+                    if len(returns) > 0 and returns.std() > 0:
+                        result.sharpe_ratio = (returns.mean() / returns.std()) * np.sqrt(252 * 24 * 60)  # Annualized
         
         return result
 

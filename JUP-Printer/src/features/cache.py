@@ -5,7 +5,10 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from typing import List, Set, Dict, Optional
-from src.features.indicators import stoch_k, atr, sma, find_divergence
+from src.features.indicators import (
+    stoch_k, atr, sma, find_divergence, ema, rsi, 
+    bollinger_bands, volume_sma, volume_ratio, macd, cci
+)
 
 
 def compute_and_cache_features(
@@ -16,7 +19,13 @@ def compute_and_cache_features(
     divergence_lookbacks: Optional[Set[int]] = None,
     compute_divergence: bool = True,
     extended_stoch: bool = True,
-    extended_atr: bool = True
+    extended_atr: bool = True,
+    rsi_lengths: Optional[Set[int]] = None,
+    ema_lengths: Optional[Set[int]] = None,
+    bb_lengths: Optional[Set[int]] = None,
+    compute_macd: bool = True,
+    compute_cci: bool = True,
+    compute_volume: bool = True
 ) -> pd.DataFrame:
     """
     Compute indicators for all specified parameter combinations and cache to Parquet.
@@ -59,11 +68,26 @@ def compute_and_cache_features(
     if divergence_lookbacks is None:
         divergence_lookbacks = {10, 15, 20, 25, 30, 35, 40, 45, 50}
     
+    # RSI lengths (common values: 7, 9, 14, 21)
+    if rsi_lengths is None:
+        rsi_lengths = {7, 9, 14, 21}
+    
+    # EMA lengths (common values for trend following)
+    if ema_lengths is None:
+        ema_lengths = {9, 12, 21, 26, 50, 100, 200}
+    
+    # Bollinger Band lengths (common: 20, 21)
+    if bb_lengths is None:
+        bb_lengths = {20, 21}
+    
     print(f"Computing features...")
     print(f"  Stochastic lengths: {sorted(stoch_lengths)}")
     print(f"  ATR lengths: {sorted(atr_lengths)}")
     if compute_divergence:
         print(f"  Divergence lookbacks: {sorted(divergence_lookbacks)}")
+    print(f"  RSI lengths: {sorted(rsi_lengths)}")
+    print(f"  EMA lengths: {sorted(ema_lengths)}")
+    print(f"  Bollinger Band lengths: {sorted(bb_lengths)}")
     
     # Start with original data
     result = df.copy()
@@ -97,6 +121,60 @@ def compute_and_cache_features(
                     result[col_name] = find_divergence(price_series, indicator_series, lookback)
             else:
                 print(f"    Skipping {stoch_col} (not computed)")
+    
+    # Compute RSI for all lengths
+    print(f"\n  Computing RSI indicators...")
+    for length in sorted(rsi_lengths):
+        col_name = f'rsi_{length}'
+        print(f"    Computing {col_name}...")
+        result[col_name] = rsi(result['close'], length)
+    
+    # Compute EMA for all lengths
+    print(f"\n  Computing EMA indicators...")
+    for length in sorted(ema_lengths):
+        col_name = f'ema_{length}'
+        print(f"    Computing {col_name}...")
+        result[col_name] = ema(result['close'], length)
+    
+    # Compute Bollinger Bands
+    print(f"\n  Computing Bollinger Bands...")
+    for length in sorted(bb_lengths):
+        bb = bollinger_bands(result['close'], length)
+        result[f'bb_upper_{length}'] = bb['bb_upper']
+        result[f'bb_middle_{length}'] = bb['bb_middle']
+        result[f'bb_lower_{length}'] = bb['bb_lower']
+        print(f"    Computed Bollinger Bands for length {length}")
+    
+    # Compute MACD (standard parameters)
+    if compute_macd:
+        print(f"\n  Computing MACD...")
+        macd_df = macd(result['close'])
+        result['macd'] = macd_df['macd']
+        result['macd_signal'] = macd_df['macd_signal']
+        result['macd_histogram'] = macd_df['macd_histogram']
+        print(f"    Computed MACD (12, 26, 9)")
+    
+    # Compute CCI (common lengths: 14, 20)
+    if compute_cci:
+        print(f"\n  Computing CCI...")
+        for length in [14, 20]:
+            col_name = f'cci_{length}'
+            print(f"    Computing {col_name}...")
+            result[col_name] = cci(result['high'], result['low'], result['close'], length)
+    
+    # Compute volume indicators
+    if compute_volume:
+        print(f"\n  Computing volume indicators...")
+        # Volume SMA for common lengths
+        for length in [10, 20, 50]:
+            col_name = f'volume_sma_{length}'
+            print(f"    Computing {col_name}...")
+            result[col_name] = volume_sma(result['volume'], length)
+        
+        # Volume ratio (short/long)
+        result['volume_ratio_10_20'] = volume_ratio(result['volume'], 10, 20)
+        result['volume_ratio_10_50'] = volume_ratio(result['volume'], 10, 50)
+        print(f"    Computed volume ratios")
     
     # Save to Parquet
     output_path.parent.mkdir(parents=True, exist_ok=True)
