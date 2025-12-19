@@ -133,8 +133,9 @@ dmypy.json
 .DS_Store
 Thumbs.db
 
-# Project specific - uncomment if you want to exclude these
-# data/processed/
-# results/*.json
-# results/*.csv
+# Project specific - exclude large data files
+JUP-Printer/data/processed/
+JUP-Printer/results/*.json
+JUP-Printer/results/*.csv
+# Keep ZIP files in repo (they're needed for setup)
 # *.zip
