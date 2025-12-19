@@ -44,6 +44,8 @@ class Position:
     trailing_stop: Optional[float] = None
     trailing_take_profit: Optional[float] = None
     trailing_activation_price: Optional[float] = None  # Price that activates trailing
+    scale_count: int = 0  # Number of times we've scaled into the position
+    initial_position_size: float = 0.0  # Size of first entry for scaling calculations
 
 
 @dataclass
@@ -77,7 +79,10 @@ class BacktestEngine:
         initial_capital: float = 10000.0,
         fee_bps: float = 4.0,  # 0.04% = 4 basis points
         maker_fee_bps: Optional[float] = None,
-        taker_fee_bps: Optional[float] = None
+        taker_fee_bps: Optional[float] = None,
+        leverage: float = 1.0,  # Leverage multiplier (1.0 = no leverage)
+        max_position_size: Optional[float] = None,  # Max position size in dollars
+        time_period: Optional[str] = None  # Filter: '1m', '2m', '3m', '6m', 'full'
     ):
         """
         Initialize backtest engine.
@@ -88,10 +93,19 @@ class BacktestEngine:
             fee_bps: Fixed fee in basis points (if maker/taker not specified)
             maker_fee_bps: Maker fee in basis points (optional)
             taker_fee_bps: Taker fee in basis points (optional)
+            leverage: Leverage multiplier (1.0 = no leverage, 5.0 = 5x leverage)
+            max_position_size: Maximum position size in dollars (None = no limit)
+            time_period: Filter data by time period ('1m', '2m', '3m', '6m', 'full' or None)
         """
+        # Filter data by time period if specified
+        if time_period and time_period != 'full':
+            data = self._filter_time_period(data, time_period)
+        
         self.data = data.copy()
         self.initial_capital = initial_capital
         self.capital = initial_capital
+        self.leverage = leverage
+        self.max_position_size = max_position_size
         
         # Fee handling
         if maker_fee_bps is not None and taker_fee_bps is not None:
@@ -133,6 +147,28 @@ class BacktestEngine:
         # Keep reference to original DataFrame for strategies that need it
         self.data_df = data
     
+    def _filter_time_period(self, data: pd.DataFrame, period: str) -> pd.DataFrame:
+        """Filter data by time period from the start."""
+        if not isinstance(data.index, pd.DatetimeIndex):
+            raise ValueError("Data index must be DatetimeIndex for time filtering")
+        
+        start_date = data.index.min()
+        
+        period_map = {
+            '1m': pd.DateOffset(months=1),
+            '2m': pd.DateOffset(months=2),
+            '3m': pd.DateOffset(months=3),
+            '6m': pd.DateOffset(months=6),
+        }
+        
+        if period not in period_map:
+            raise ValueError(f"Unknown time period: {period}. Use '1m', '2m', '3m', '6m', or 'full'")
+        
+        end_date = start_date + period_map[period]
+        filtered = data[(data.index >= start_date) & (data.index < end_date)]
+        
+        return filtered
+    
     def _calculate_fee(self, notional: float, is_maker: bool = False) -> float:
         """Calculate trading fee."""
         if self.use_maker_taker:
@@ -141,63 +177,166 @@ class BacktestEngine:
             fee_bps = self.fee_bps
         return notional * (fee_bps / 10000.0)
     
-    def _enter_long(self, price: float, timestamp: pd.Timestamp, quantity: Optional[float] = None) -> bool:
-        """Enter long position."""
+    def _enter_long(
+        self, 
+        price: float, 
+        timestamp: pd.Timestamp, 
+        quantity: Optional[float] = None,
+        position_size_usd: Optional[float] = None
+    ) -> bool:
+        """
+        Enter long position.
+        
+        Args:
+            price: Entry price
+            timestamp: Entry timestamp
+            quantity: Quantity to buy (if None, uses position_size_usd or all capital)
+            position_size_usd: Position size in USD (takes precedence over quantity)
+        """
         if self.position.side != PositionSide.FLAT:
             return False
         
-        if quantity is None:
-            # Use all available capital
-            fee = self._calculate_fee(self.capital)
-            quantity = (self.capital - fee) / price
+        # Determine position size
+        if position_size_usd is not None:
+            # Use specified USD amount
+            notional = position_size_usd * self.leverage
+            quantity = notional / price
+        elif quantity is None:
+            # Use all available capital with leverage
+            available = self.capital * self.leverage
+            fee = self._calculate_fee(available)
+            notional = available - fee
+            quantity = notional / price
+        else:
+            notional = quantity * price
         
-        notional = quantity * price
+        # Apply max position size constraint
+        if self.max_position_size is not None:
+            max_notional = self.max_position_size * self.leverage
+            if notional > max_notional:
+                notional = max_notional
+                quantity = notional / price
+        
+        # Check if we have enough capital (considering leverage)
+        required_capital = notional / self.leverage
         fee = self._calculate_fee(notional)
+        total_cost = required_capital + fee
         
-        if notional + fee > self.capital:
+        if total_cost > self.capital:
             return False
         
         self.position.side = PositionSide.LONG
         self.position.entry_price = price
         self.position.entry_time = timestamp
         self.position.quantity = quantity
-        self.capital -= (notional + fee)
+        self.position.initial_position_size = notional / self.leverage  # Store base size
+        self.position.scale_count = 0
+        self.capital -= total_cost
         
         return True
     
-    def _enter_short(self, price: float, timestamp: pd.Timestamp, quantity: Optional[float] = None) -> bool:
-        """Enter short position."""
+    def _enter_short(
+        self, 
+        price: float, 
+        timestamp: pd.Timestamp, 
+        quantity: Optional[float] = None,
+        position_size_usd: Optional[float] = None
+    ) -> bool:
+        """
+        Enter short position.
+        
+        Args:
+            price: Entry price
+            timestamp: Entry timestamp
+            quantity: Quantity to short (if None, uses position_size_usd or all capital)
+            position_size_usd: Position size in USD (takes precedence over quantity)
+        """
         if self.position.side != PositionSide.FLAT:
             return False
         
-        if quantity is None:
-            # Use all available capital
-            fee = self._calculate_fee(self.capital)
-            quantity = self.capital / price  # For shorts, we get the notional
+        # Determine position size
+        if position_size_usd is not None:
+            # Use specified USD amount
+            notional = position_size_usd * self.leverage
+            quantity = notional / price
+        elif quantity is None:
+            # Use all available capital with leverage
+            available = self.capital * self.leverage
+            fee = self._calculate_fee(available)
+            notional = available - fee
+            quantity = notional / price
+        else:
+            notional = quantity * price
         
-        notional = quantity * price
+        # Apply max position size constraint
+        if self.max_position_size is not None:
+            max_notional = self.max_position_size * self.leverage
+            if notional > max_notional:
+                notional = max_notional
+                quantity = notional / price
+        
+        # Check if we have enough capital (considering leverage)
         fee = self._calculate_fee(notional)
         
-        if notional + fee > self.capital:
+        if fee > self.capital:
             return False
         
         self.position.side = PositionSide.SHORT
         self.position.entry_price = price
         self.position.entry_time = timestamp
         self.position.quantity = quantity
+        self.position.initial_position_size = notional / self.leverage  # Store base size
+        self.position.scale_count = 0
         self.capital -= fee  # Only pay fee, not the notional (we're borrowing)
         
         return True
     
-    def _add_to_long(self, price: float, quantity: float) -> bool:
-        """Add to existing long position (scaling in)."""
+    def _add_to_long(
+        self, 
+        price: float, 
+        quantity: Optional[float] = None,
+        scale_multiplier: float = 1.5
+    ) -> bool:
+        """
+        Add to existing long position (scaling in).
+        
+        Args:
+            price: Entry price for additional position
+            quantity: Quantity to add (if None, calculates based on scale_multiplier)
+            scale_multiplier: Multiplier for position size (1.5 = 50% larger than previous)
+        """
         if self.position.side != PositionSide.LONG:
             return False
         
-        notional = quantity * price
-        fee = self._calculate_fee(notional)
+        # Calculate quantity based on scale multiplier if not provided
+        if quantity is None:
+            # Calculate size: each scale is scale_multiplier times the previous scale size
+            # Scale 1: initial_size * scale_multiplier
+            # Scale 2: initial_size * scale_multiplier^2
+            # etc.
+            scale_size_usd = self.position.initial_position_size * (scale_multiplier ** (self.position.scale_count + 1))
+            notional = scale_size_usd * self.leverage
+            quantity = notional / price
+        else:
+            notional = quantity * price
         
-        if notional + fee > self.capital:
+        # Apply max position size constraint
+        current_notional = self.position.quantity * price
+        if self.max_position_size is not None:
+            max_total_notional = self.max_position_size * self.leverage
+            if current_notional + notional > max_total_notional:
+                max_additional = max_total_notional - current_notional
+                if max_additional <= 0:
+                    return False
+                notional = max_additional
+                quantity = notional / price
+        
+        # Check capital
+        required_capital = notional / self.leverage
+        fee = self._calculate_fee(notional)
+        total_cost = required_capital + fee
+        
+        if total_cost > self.capital:
             return False
         
         # Update average entry price (weighted average)
@@ -206,19 +345,52 @@ class BacktestEngine:
         self.position.entry_price = total_notional / total_quantity
         
         self.position.quantity = total_quantity
-        self.capital -= (notional + fee)
+        self.position.scale_count += 1
+        self.capital -= total_cost
         
         return True
     
-    def _add_to_short(self, price: float, quantity: float) -> bool:
-        """Add to existing short position (scaling in)."""
+    def _add_to_short(
+        self, 
+        price: float, 
+        quantity: Optional[float] = None,
+        scale_multiplier: float = 1.5
+    ) -> bool:
+        """
+        Add to existing short position (scaling in).
+        
+        Args:
+            price: Entry price for additional position
+            quantity: Quantity to add (if None, calculates based on scale_multiplier)
+            scale_multiplier: Multiplier for position size (1.5 = 50% larger than previous)
+        """
         if self.position.side != PositionSide.SHORT:
             return False
         
-        notional = quantity * price
+        # Calculate quantity based on scale multiplier if not provided
+        if quantity is None:
+            # Calculate size: each scale is scale_multiplier times the previous scale size
+            scale_size_usd = self.position.initial_position_size * (scale_multiplier ** (self.position.scale_count + 1))
+            notional = scale_size_usd * self.leverage
+            quantity = notional / price
+        else:
+            notional = quantity * price
+        
+        # Apply max position size constraint
+        current_notional = self.position.quantity * price
+        if self.max_position_size is not None:
+            max_total_notional = self.max_position_size * self.leverage
+            if current_notional + notional > max_total_notional:
+                max_additional = max_total_notional - current_notional
+                if max_additional <= 0:
+                    return False
+                notional = max_additional
+                quantity = notional / price
+        
+        # Check capital (shorts only pay fees)
         fee = self._calculate_fee(notional)
         
-        if notional + fee > self.capital:
+        if fee > self.capital:
             return False
         
         # Update average entry price (weighted average)
@@ -227,6 +399,7 @@ class BacktestEngine:
         self.position.entry_price = total_notional / total_quantity
         
         self.position.quantity = total_quantity
+        self.position.scale_count += 1
         self.capital -= fee  # Only pay fee for shorts
         
         return True
@@ -242,12 +415,15 @@ class BacktestEngine:
         if self.position.side == PositionSide.LONG:
             # Long exit: sell
             proceeds = notional - fee
-            self.capital += proceeds
+            # Add back the leveraged capital we used
+            self.capital += proceeds + (self.position.quantity * self.position.entry_price / self.leverage)
             pnl = proceeds - (self.position.quantity * self.position.entry_price)
         else:  # SHORT
             # Short exit: buy back
             cost = notional + fee
-            self.capital += (self.position.quantity * self.position.entry_price) - cost
+            # For shorts, we get back the initial capital we put up
+            initial_capital_used = (self.position.quantity * self.position.entry_price) / self.leverage
+            self.capital += initial_capital_used - cost
             pnl = (self.position.quantity * self.position.entry_price) - cost
         
         pnl_pct = (pnl / (self.position.quantity * self.position.entry_price)) * 100
@@ -476,13 +652,20 @@ class BacktestEngine:
             timestamp = self.data_index[idx]
             row = RowProxy(self, idx)
             
-            # Update equity curve
+            # Update equity curve (accounting for leverage)
             current_equity = self.capital
             if self.position.side != PositionSide.FLAT:
                 if self.position.side == PositionSide.LONG:
-                    current_equity += self.position.quantity * self.data_close[idx]
+                    # Long: current value of position + remaining capital
+                    position_value = self.position.quantity * self.data_close[idx]
+                    initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                    unrealized_pnl = (position_value - (self.position.quantity * self.position.entry_price)) * self.leverage
+                    current_equity += initial_cost + unrealized_pnl
                 else:  # SHORT
-                    current_equity += self.position.quantity * (self.position.entry_price - self.data_close[idx])
+                    # Short: profit/loss from price movement + remaining capital
+                    initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                    unrealized_pnl = (self.position.quantity * (self.position.entry_price - self.data_close[idx])) * self.leverage
+                    current_equity += initial_cost + unrealized_pnl
             self.equity_curve[idx] = current_equity
             
             # Check for exits first (stops)
