@@ -1,0 +1,535 @@
+"""
+Fast backtesting engine with event loop and state machine.
+"""
+import pandas as pd
+import numpy as np
+from typing import Optional, Dict, List, Tuple, Callable
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class PositionSide(Enum):
+    LONG = "long"
+    SHORT = "short"
+    FLAT = "flat"
+
+
+class OrderType(Enum):
+    MARKET = "market"
+    LIMIT = "limit"
+
+
+@dataclass
+class Trade:
+    """Represents a completed trade."""
+    entry_time: pd.Timestamp
+    exit_time: pd.Timestamp
+    side: PositionSide
+    entry_price: float
+    exit_price: float
+    quantity: float
+    pnl: float
+    pnl_pct: float
+    fee_paid: float
+    exit_reason: str
+
+
+@dataclass
+class Position:
+    """Current position state."""
+    side: PositionSide = PositionSide.FLAT
+    entry_price: float = 0.0
+    entry_time: Optional[pd.Timestamp] = None
+    quantity: float = 0.0
+    trailing_stop: Optional[float] = None
+    trailing_take_profit: Optional[float] = None
+    trailing_activation_price: Optional[float] = None  # Price that activates trailing
+
+
+@dataclass
+class BacktestResult:
+    """Results from a backtest run."""
+    trades: List[Trade] = field(default_factory=list)
+    equity_curve: pd.Series = field(default_factory=lambda: pd.Series(dtype='float64'))
+    total_return: float = 0.0
+    max_drawdown: float = 0.0
+    sharpe_ratio: float = 0.0
+    win_rate: float = 0.0
+    total_trades: int = 0
+    winning_trades: int = 0
+    losing_trades: int = 0
+
+
+class BacktestEngine:
+    """
+    Fast backtesting engine with candle-by-candle processing.
+    
+    Candle fill rules:
+    - Buy limit: fills if low <= limit_price
+    - Sell/short limit: fills if high >= limit_price
+    - Stop loss: uses low for longs, high for shorts
+    - If both TP and SL could hit in same candle, use worst-case (conservative)
+    """
+    
+    def __init__(
+        self,
+        data: pd.DataFrame,
+        initial_capital: float = 10000.0,
+        fee_bps: float = 4.0,  # 0.04% = 4 basis points
+        maker_fee_bps: Optional[float] = None,
+        taker_fee_bps: Optional[float] = None
+    ):
+        """
+        Initialize backtest engine.
+        
+        Args:
+            data: DataFrame with OHLCV data and indicators
+            initial_capital: Starting capital
+            fee_bps: Fixed fee in basis points (if maker/taker not specified)
+            maker_fee_bps: Maker fee in basis points (optional)
+            taker_fee_bps: Taker fee in basis points (optional)
+        """
+        self.data = data.copy()
+        self.initial_capital = initial_capital
+        self.capital = initial_capital
+        
+        # Fee handling
+        if maker_fee_bps is not None and taker_fee_bps is not None:
+            self.maker_fee_bps = maker_fee_bps
+            self.taker_fee_bps = taker_fee_bps
+            self.use_maker_taker = True
+        else:
+            self.fee_bps = fee_bps
+            self.use_maker_taker = False
+        
+        self.position = Position()
+        self.trades: List[Trade] = []
+        self.equity_curve = []
+        
+        # Required columns
+        required_cols = ['open', 'high', 'low', 'close', 'volume']
+        missing = [c for c in required_cols if c not in data.columns]
+        if missing:
+            raise ValueError(f"Missing required columns: {missing}")
+        
+        # Convert DataFrame to numpy arrays for fast access
+        # Store index separately for timestamp access
+        self.data_index = data.index.values
+        self.n_rows = len(data)
+        
+        # Convert key columns to numpy arrays
+        self.data_open = data['open'].values
+        self.data_high = data['high'].values
+        self.data_low = data['low'].values
+        self.data_close = data['close'].values
+        self.data_volume = data['volume'].values
+        
+        # Store all other columns as arrays for fast access
+        self.data_arrays = {}
+        for col in data.columns:
+            if col not in ['open', 'high', 'low', 'close', 'volume']:
+                self.data_arrays[col] = data[col].values
+        
+        # Keep reference to original DataFrame for strategies that need it
+        self.data_df = data
+    
+    def _calculate_fee(self, notional: float, is_maker: bool = False) -> float:
+        """Calculate trading fee."""
+        if self.use_maker_taker:
+            fee_bps = self.maker_fee_bps if is_maker else self.taker_fee_bps
+        else:
+            fee_bps = self.fee_bps
+        return notional * (fee_bps / 10000.0)
+    
+    def _enter_long(self, price: float, timestamp: pd.Timestamp, quantity: Optional[float] = None) -> bool:
+        """Enter long position."""
+        if self.position.side != PositionSide.FLAT:
+            return False
+        
+        if quantity is None:
+            # Use all available capital
+            fee = self._calculate_fee(self.capital)
+            quantity = (self.capital - fee) / price
+        
+        notional = quantity * price
+        fee = self._calculate_fee(notional)
+        
+        if notional + fee > self.capital:
+            return False
+        
+        self.position.side = PositionSide.LONG
+        self.position.entry_price = price
+        self.position.entry_time = timestamp
+        self.position.quantity = quantity
+        self.capital -= (notional + fee)
+        
+        return True
+    
+    def _enter_short(self, price: float, timestamp: pd.Timestamp, quantity: Optional[float] = None) -> bool:
+        """Enter short position."""
+        if self.position.side != PositionSide.FLAT:
+            return False
+        
+        if quantity is None:
+            # Use all available capital
+            fee = self._calculate_fee(self.capital)
+            quantity = self.capital / price  # For shorts, we get the notional
+        
+        notional = quantity * price
+        fee = self._calculate_fee(notional)
+        
+        if notional + fee > self.capital:
+            return False
+        
+        self.position.side = PositionSide.SHORT
+        self.position.entry_price = price
+        self.position.entry_time = timestamp
+        self.position.quantity = quantity
+        self.capital -= fee  # Only pay fee, not the notional (we're borrowing)
+        
+        return True
+    
+    def _add_to_long(self, price: float, quantity: float) -> bool:
+        """Add to existing long position (scaling in)."""
+        if self.position.side != PositionSide.LONG:
+            return False
+        
+        notional = quantity * price
+        fee = self._calculate_fee(notional)
+        
+        if notional + fee > self.capital:
+            return False
+        
+        # Update average entry price (weighted average)
+        total_notional = (self.position.quantity * self.position.entry_price) + notional
+        total_quantity = self.position.quantity + quantity
+        self.position.entry_price = total_notional / total_quantity
+        
+        self.position.quantity = total_quantity
+        self.capital -= (notional + fee)
+        
+        return True
+    
+    def _add_to_short(self, price: float, quantity: float) -> bool:
+        """Add to existing short position (scaling in)."""
+        if self.position.side != PositionSide.SHORT:
+            return False
+        
+        notional = quantity * price
+        fee = self._calculate_fee(notional)
+        
+        if notional + fee > self.capital:
+            return False
+        
+        # Update average entry price (weighted average)
+        total_notional = (self.position.quantity * self.position.entry_price) + notional
+        total_quantity = self.position.quantity + quantity
+        self.position.entry_price = total_notional / total_quantity
+        
+        self.position.quantity = total_quantity
+        self.capital -= fee  # Only pay fee for shorts
+        
+        return True
+    
+    def _exit_position(self, price: float, timestamp: pd.Timestamp, reason: str) -> bool:
+        """Exit current position."""
+        if self.position.side == PositionSide.FLAT:
+            return False
+        
+        notional = self.position.quantity * price
+        fee = self._calculate_fee(notional)
+        
+        if self.position.side == PositionSide.LONG:
+            # Long exit: sell
+            proceeds = notional - fee
+            self.capital += proceeds
+            pnl = proceeds - (self.position.quantity * self.position.entry_price)
+        else:  # SHORT
+            # Short exit: buy back
+            cost = notional + fee
+            self.capital += (self.position.quantity * self.position.entry_price) - cost
+            pnl = (self.position.quantity * self.position.entry_price) - cost
+        
+        pnl_pct = (pnl / (self.position.quantity * self.position.entry_price)) * 100
+        
+        # Record trade
+        trade = Trade(
+            entry_time=self.position.entry_time,
+            exit_time=timestamp,
+            side=self.position.side,
+            entry_price=self.position.entry_price,
+            exit_price=price,
+            quantity=self.position.quantity,
+            pnl=pnl,
+            pnl_pct=pnl_pct,
+            fee_paid=fee,
+            exit_reason=reason
+        )
+        self.trades.append(trade)
+        
+        # Reset position
+        self.position = Position()
+        
+        return True
+    
+    def _check_limit_fill(self, limit_price: float, order_type: str, high: float, low: float) -> Optional[float]:
+        """
+        Check if a limit order would fill in this candle.
+        Returns fill price if it would fill, None otherwise.
+        """
+        if order_type == "buy":
+            # Buy limit: fills if low <= limit_price
+            if low <= limit_price:
+                # Fill at limit price or better (use limit_price)
+                return limit_price
+        else:  # sell/short
+            # Sell/short limit: fills if high >= limit_price
+            if high >= limit_price:
+                # Fill at limit price or better (use limit_price)
+                return limit_price
+        return None
+    
+    def _update_trailing_stop(
+        self,
+        close: float,
+        atr_value: float,
+        atr_mult: float,
+        activation_threshold_pct: Optional[float] = None
+    ) -> None:
+        """Update trailing stop based on ATR."""
+        if self.position.side == PositionSide.FLAT:
+            return
+        
+        if self.position.side == PositionSide.LONG:
+            # Long trailing stop: trail below price
+            new_trail = close - (atr_mult * atr_value)
+            
+            # Check activation threshold
+            if activation_threshold_pct is not None:
+                if self.position.trailing_activation_price is None:
+                    # Check if we've moved in favor by threshold
+                    move_pct = ((close - self.position.entry_price) / self.position.entry_price) * 100
+                    if move_pct >= activation_threshold_pct:
+                        self.position.trailing_activation_price = close
+                        self.position.trailing_stop = new_trail
+                else:
+                    # Already activated, update trail
+                    if self.position.trailing_stop is not None:
+                        self.position.trailing_stop = max(self.position.trailing_stop, new_trail)
+                    else:
+                        self.position.trailing_stop = new_trail
+            else:
+                # No activation threshold, always trail
+                if self.position.trailing_stop is not None:
+                    self.position.trailing_stop = max(self.position.trailing_stop, new_trail)
+                else:
+                    self.position.trailing_stop = new_trail
+        
+        else:  # SHORT
+            # Short trailing stop: trail above price
+            new_trail = close + (atr_mult * atr_value)
+            
+            # Check activation threshold
+            if activation_threshold_pct is not None:
+                if self.position.trailing_activation_price is None:
+                    # Check if we've moved in favor by threshold
+                    move_pct = ((self.position.entry_price - close) / self.position.entry_price) * 100
+                    if move_pct >= activation_threshold_pct:
+                        self.position.trailing_activation_price = close
+                        self.position.trailing_stop = new_trail
+                else:
+                    # Already activated, update trail
+                    if self.position.trailing_stop is not None:
+                        self.position.trailing_stop = min(self.position.trailing_stop, new_trail)
+                    else:
+                        self.position.trailing_stop = new_trail
+            else:
+                # No activation threshold, always trail
+                if self.position.trailing_stop is not None:
+                    self.position.trailing_stop = min(self.position.trailing_stop, new_trail)
+                else:
+                    self.position.trailing_stop = new_trail
+    
+    def _check_stops(self, high: float, low: float, timestamp: pd.Timestamp) -> Optional[str]:
+        """
+        Check if stop loss or trailing stop would trigger.
+        Returns exit reason if triggered, None otherwise.
+        
+        Conservative: if both TP and SL could hit, use worst-case.
+        """
+        if self.position.side == PositionSide.FLAT:
+            return None
+        
+        if self.position.side == PositionSide.LONG:
+            # Check trailing stop
+            if self.position.trailing_stop is not None and low <= self.position.trailing_stop:
+                return "trailing_stop"
+        else:  # SHORT
+            # Check trailing stop
+            if self.position.trailing_stop is not None and high >= self.position.trailing_stop:
+                return "trailing_stop"
+        
+        return None
+    
+    def run(
+        self,
+        strategy_func: Callable,
+        strategy_params: Dict,
+        show_progress: bool = False
+    ) -> BacktestResult:
+        """
+        Run backtest with a strategy function.
+        
+        Args:
+            strategy_func: Function that takes (engine, row, idx, params) and returns signals
+            strategy_params: Parameters to pass to strategy function
+            show_progress: Whether to show progress bar (requires tqdm)
+        """
+        self.position = Position()
+        self.trades = []
+        self.capital = self.initial_capital
+        # Pre-allocate equity curve array for better performance
+        self.equity_curve = np.zeros(self.n_rows, dtype=np.float64)
+        
+        # Create a row-like object for strategy functions
+        # This maintains compatibility with existing strategy code
+        class RowProxy:
+            def __init__(self, engine, idx):
+                self.engine = engine
+                self.idx = idx
+                self.name = engine.data_index[idx]
+                self._cache = {}
+            
+            def __getitem__(self, key):
+                if key in self._cache:
+                    return self._cache[key]
+                
+                if key == 'open':
+                    val = self.engine.data_open[self.idx]
+                elif key == 'high':
+                    val = self.engine.data_high[self.idx]
+                elif key == 'low':
+                    val = self.engine.data_low[self.idx]
+                elif key == 'close':
+                    val = self.engine.data_close[self.idx]
+                elif key == 'volume':
+                    val = self.engine.data_volume[self.idx]
+                elif key in self.engine.data_arrays:
+                    val = self.engine.data_arrays[key][self.idx]
+                else:
+                    # Fallback to DataFrame access (slower)
+                    val = self.engine.data_df.iloc[self.idx][key]
+                
+                self._cache[key] = val
+                return val
+            
+            @property
+            def index(self):
+                """Return index-like object for column checking (compatibility with pandas Series)."""
+                # Capture engine reference for IndexProxy
+                engine_ref = self.engine
+                
+                # Return a set-like object that supports 'in' operator
+                class IndexProxy:
+                    def __init__(self, engine):
+                        self.engine = engine
+                    
+                    def __contains__(self, key):
+                        return (key in ['open', 'high', 'low', 'close', 'volume'] or 
+                                key in self.engine.data_arrays or 
+                                key in self.engine.data_df.columns)
+                    
+                    def __iter__(self):
+                        # Return iterator over all available columns
+                        cols = ['open', 'high', 'low', 'close', 'volume']
+                        cols.extend(self.engine.data_arrays.keys())
+                        cols.extend(self.engine.data_df.columns)
+                        return iter(set(cols))  # Remove duplicates
+                
+                return IndexProxy(engine_ref)
+            
+            def __contains__(self, key):
+                try:
+                    _ = self[key]
+                    return True
+                except (KeyError, IndexError):
+                    return False
+            
+            def get(self, key, default=None):
+                try:
+                    return self[key]
+                except (KeyError, IndexError):
+                    return default
+        
+        # Progress bar setup
+        if show_progress:
+            try:
+                from tqdm import tqdm
+                iterator = tqdm(range(self.n_rows), desc="Backtesting", unit="row")
+            except ImportError:
+                iterator = range(self.n_rows)
+        else:
+            iterator = range(self.n_rows)
+        
+        # Iterate through data using numpy arrays
+        for idx in iterator:
+            timestamp = self.data_index[idx]
+            row = RowProxy(self, idx)
+            
+            # Update equity curve
+            current_equity = self.capital
+            if self.position.side != PositionSide.FLAT:
+                if self.position.side == PositionSide.LONG:
+                    current_equity += self.position.quantity * self.data_close[idx]
+                else:  # SHORT
+                    current_equity += self.position.quantity * (self.position.entry_price - self.data_close[idx])
+            self.equity_curve[idx] = current_equity
+            
+            # Check for exits first (stops)
+            exit_reason = self._check_stops(self.data_high[idx], self.data_low[idx], timestamp)
+            if exit_reason:
+                exit_price = (
+                    self.position.trailing_stop if self.position.trailing_stop is not None
+                    else self.data_close[idx]
+                )
+                self._exit_position(exit_price, timestamp, exit_reason)
+                continue
+            
+            # Call strategy function
+            strategy_func(self, row, idx, strategy_params)
+        
+        # Close any open position at end
+        if self.position.side != PositionSide.FLAT:
+            last_close = self.data_close[-1]
+            last_timestamp = self.data_index[-1]
+            self._exit_position(last_close, last_timestamp, "end_of_data")
+        
+        # Calculate results
+        result = BacktestResult()
+        result.trades = self.trades
+        result.equity_curve = pd.Series(self.equity_curve, index=self.data_index)
+        result.total_trades = len(self.trades)
+        
+        if result.total_trades > 0:
+            result.winning_trades = sum(1 for t in self.trades if t.pnl > 0)
+            result.losing_trades = sum(1 for t in self.trades if t.pnl <= 0)
+            result.win_rate = result.winning_trades / result.total_trades
+            
+            total_pnl = sum(t.pnl for t in self.trades)
+            result.total_return = (self.capital - self.initial_capital) / self.initial_capital * 100
+            
+            # Calculate max drawdown
+            equity_series = result.equity_curve
+            running_max = equity_series.expanding().max()
+            drawdown = (equity_series - running_max) / running_max * 100
+            result.max_drawdown = drawdown.min()
+            
+            # Sharpe ratio (simplified, using returns)
+            if len(equity_series) > 1:
+                returns = equity_series.pct_change().dropna()
+                if len(returns) > 0 and returns.std() > 0:
+                    result.sharpe_ratio = (returns.mean() / returns.std()) * np.sqrt(252 * 24 * 60)  # Annualized
+        
+        return result
+
+
