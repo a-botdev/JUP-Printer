@@ -1,154 +1,174 @@
-# Trading Fee Structure
+# Simplified Fee Structure
 
 ## Overview
 
-The backtesting engine now includes realistic trading and funding fees based on Bybit/Blofin exchange rates.
+The backtesting engine uses a **simplified fee structure: 0.08% per transaction** (buy or sell).
 
-## Trading Fees
+This single fee includes both trading fees and funding fees, making calculations simple and realistic.
 
-### Bybit/Blofin Perpetual Futures Fees (VIP0)
+## Fee Breakdown
 
-- **Maker Fee**: 0.01% (1 basis point)
-  - Applied when placing limit orders that add liquidity
-  - Lower fee because you're providing liquidity
+### Per Transaction: 0.08%
 
-- **Taker Fee**: 0.06% (6 basis points)
-  - Applied when placing market orders that take liquidity
-  - Higher fee because you're consuming liquidity
-  - **Default**: Engine uses taker fee (conservative assumption)
+Includes:
+- **Trading fee**: 0.06% (taker/market order fee on Blofin)
+- **Funding fee**: 0.02% (assumes ~16 hour max hold = 2 funding periods)
 
-### Fee Calculation
+### Round Trip: 0.16%
 
-Trading fees are charged on:
-- **Entry**: When opening a position
-- **Exit**: When closing a position
+- **Entry**: 0.08% (when opening position)
+- **Exit**: 0.08% (when closing position)
+- **Total**: 0.16% per complete trade
 
-**Example** (5x leverage, $10,000 position):
-- Entry fee: $10,000 × 0.06% = $6.00
-- Exit fee: $10,000 × 0.06% = $6.00
-- **Total trading fees**: $12.00 per round trip
+## Why This Structure?
 
-## Funding Fees (Borrowing Costs)
+1. **Blofin DPI Trading**: Always uses market orders (taker fees)
+2. **No Limit Orders**: Can't place limit orders, so always pay taker fee
+3. **Funding Fee**: Assumes positions held < 16 hours (2 funding periods)
+4. **Simplified**: One fee per transaction instead of complex calculations
 
-### How Funding Works
+## Fee Calculation Examples
 
-- Funding fees are charged **every 8 hours** for leveraged positions
-- Fee is applied to the **notional value** (leveraged position size)
-- Can be positive (you pay) or negative (you receive)
-- Typical range: 0.01-0.1% per 8 hours
+### Example 1: $10,000 Position, 5x Leverage
 
-### Default Funding Rate
+**Entry:**
+- Notional: $10,000 × 5 = $50,000
+- Entry fee: $50,000 × 0.08% = $40.00
 
-- **Default**: 0.01% per 8 hours (1 basis point)
-- This is a conservative estimate for typical market conditions
+**Exit (after 12 hours):**
+- Notional: $50,000 (assuming same price)
+- Exit fee: $50,000 × 0.08% = $40.00
 
-### Funding Fee Calculation
+**Total fees**: $80.00 per round trip
 
-For positions held < 24 hours:
+### Example 2: $1,000 Position, 5x Leverage
 
-| Hours Held | Funding Periods | Total Funding Fee |
-|------------|----------------|-------------------|
-| 0-8 hours  | 1 period       | 0.01% of notional |
-| 8-16 hours | 2 periods      | 0.02% of notional |
-| 16-24 hours| 3 periods      | 0.03% of notional |
+**Entry:**
+- Notional: $1,000 × 5 = $5,000
+- Entry fee: $5,000 × 0.08% = $4.00
 
-**Example** (5x leverage, $10,000 position, held 12 hours):
-- Notional value: $10,000 × 5 = $50,000
-- Funding periods: 2 (12 hours / 8 = 1.5, rounded up to 2)
-- Funding fee: $50,000 × 0.01% × 2 = $10.00
+**Exit:**
+- Exit fee: $5,000 × 0.08% = $4.00
 
-### Total Cost Example
+**Total fees**: $8.00 per round trip
 
-**Scenario**: 5x leverage, $10,000 position, held 12 hours
+## Impact on Profitability
 
-1. **Entry trading fee**: $10,000 × 0.06% = $6.00
-2. **Exit trading fee**: $10,000 × 0.06% = $6.00
-3. **Funding fee**: $50,000 × 0.01% × 2 = $10.00
-4. **Total fees**: $22.00
+### Minimum Profit Threshold
 
-**Impact on profitability**:
-- For a $100 profit trade: Net = $100 - $22 = $78 (22% fee impact)
-- For a $50 profit trade: Net = $50 - $22 = $28 (44% fee impact)
-- For a $20 profit trade: Net = $20 - $22 = -$2 (unprofitable due to fees)
+To break even after fees (5x leverage, $10,000 position):
+- **Minimum profit needed**: ~$80 (to cover 0.16% round trip fees)
+- **As % of position**: 0.16% of notional value
+
+### Fee Impact by Trade Size
+
+| Position Size | Leverage | Notional | Entry Fee | Exit Fee | Total Fees |
+|---------------|----------|----------|-----------|----------|------------|
+| $1,000        | 5x       | $5,000   | $4.00     | $4.00    | $8.00      |
+| $5,000        | 5x       | $25,000  | $20.00    | $20.00   | $40.00     |
+| $10,000       | 5x       | $50,000  | $40.00    | $40.00   | $80.00     |
+| $20,000       | 5x       | $100,000 | $80.00    | $80.00   | $160.00    |
 
 ## Key Insights
 
-### 1. Fee Impact Increases with Leverage
+### 1. Fees Scale with Leverage
 
-Higher leverage = larger notional = higher funding fees
+Higher leverage = larger notional = higher fees
 
 **Example**:
-- 1x leverage, $10,000 position: Funding fee = $10,000 × 0.01% × 2 = $2.00
-- 5x leverage, $10,000 position: Funding fee = $50,000 × 0.01% × 2 = $10.00
+- 1x leverage, $10,000: Fees = $10,000 × 0.16% = $16.00
+- 5x leverage, $10,000: Fees = $50,000 × 0.16% = $80.00
 
-### 2. Short Holding Times Minimize Funding Fees
+### 2. Fixed Fee Per Transaction
 
-- Positions held < 8 hours: Only 1 funding period
-- Positions held 8-16 hours: 2 funding periods
-- Positions held 16-24 hours: 3 funding periods
+- Same fee regardless of holding time (up to 16 hours)
+- No need to track funding periods
+- Simple and predictable
 
-**Strategy implication**: Quick in-and-out trades minimize funding costs.
+### 3. Conservative Estimate
 
-### 3. Trading Fees Are Fixed Per Trade
+The 0.08% fee is slightly conservative:
+- Actual trading fee: 0.06%
+- Actual funding (16h): ~0.02%
+- **Total**: 0.08% (rounded up slightly for safety)
 
-- Entry + Exit = 0.12% total (with taker fees)
-- This is a fixed cost regardless of holding time
-- More trades = more trading fees
+### 4. Minimum Profit Requirements
 
-### 4. Minimum Profit Threshold
-
-To be profitable after fees (5x leverage, 12-hour hold):
-- Minimum profit needed: ~$22-25 (to cover fees)
-- This means trades need to move ~0.22-0.25% in your favor just to break even
+Trades need to move enough to cover fees:
+- **5x leverage**: Need ~0.16% move just to break even
+- **Small moves**: May be unprofitable after fees
+- **Strategy implication**: Focus on trades with larger profit potential
 
 ## Configuration
 
-### In Backtest Engine
+### Default (Automatic)
+
+The engine automatically uses 0.08% per transaction:
+
+```python
+engine = BacktestEngine(
+    df,
+    initial_capital=10000,
+    leverage=5.0
+    # fee_bps defaults to 8.0 (0.08%)
+)
+```
+
+### Custom Fee (if needed)
 
 ```python
 engine = BacktestEngine(
     df,
     initial_capital=10000,
     leverage=5.0,
-    taker_fee_bps=6.0,      # 0.06% taker fee
-    maker_fee_bps=1.0,      # 0.01% maker fee
-    funding_fee_bps_per_8h=1.0  # 0.01% per 8 hours
+    fee_bps=8.0  # 0.08% per transaction
 )
 ```
 
-### In Parameter Search Scripts
+## Comparison to Other Exchanges
 
-The `run_tp_sl_search.py` script automatically uses Bybit/Blofin fees:
-- Taker fee: 0.06%
-- Maker fee: 0.01%
-- Funding fee: 0.01% per 8 hours
+| Exchange | Trading Fee | Funding (16h) | Total Per Transaction |
+|----------|-------------|---------------|----------------------|
+| **Blofin** | 0.06% | 0.02% | **0.08%** |
+| Bybit | 0.06% | 0.02% | 0.08% |
+| Binance | 0.04% | 0.02% | 0.06% |
+| OKX | 0.05% | 0.02% | 0.07% |
 
-## Fee Comparison
+**Note**: We use Blofin rates as they match the DPI trading integration.
 
-| Exchange | Maker Fee | Taker Fee | Funding (per 8h) |
-|----------|-----------|-----------|-------------------|
-| Bybit/Blofin | 0.01% | 0.06% | 0.01-0.1% |
-| Binance | 0.02% | 0.04% | 0.01-0.1% |
-| OKX | 0.02% | 0.05% | 0.01-0.1% |
+## Strategy Implications
 
-**Note**: We use Bybit/Blofin rates as they're competitive and commonly used.
+### 1. Fee-Aware Entry/Exit
 
-## Impact on Strategy Performance
+- Factor in 0.16% round trip cost
+- Ensure profit targets account for fees
+- Avoid overtrading (each trade costs 0.16%)
 
-### Before Fees
-- Strategy shows 10% return
-- Looks profitable
+### 2. Position Sizing
 
-### After Fees (Realistic)
-- Trading fees: -0.12% per trade
-- Funding fees: -0.01-0.03% per trade (for < 24h holds)
-- **Net return**: ~8-9% (fees reduce returns by 10-20%)
+- Larger positions = higher absolute fees
+- But fee % stays the same (0.08% per transaction)
+- Consider fee impact when sizing positions
 
-### Key Takeaway
+### 3. Profit Targets
 
-Fees significantly impact profitability, especially for:
-- High-frequency strategies (many trades)
-- High leverage (larger notional = more funding fees)
-- Small profit targets (fees eat into profits)
+- Minimum profit target: > 0.2% to account for fees
+- Recommended: > 0.5% for good risk/reward
+- Small moves (< 0.2%) may be unprofitable
 
-**Recommendation**: Always factor fees into your strategy design and backtesting.
+### 4. Win Rate Requirements
+
+With 0.16% round trip fees:
+- Need > 50% win rate if avg win = avg loss
+- Need > 40% win rate if avg win = 2× avg loss
+- Fees reduce overall profitability
+
+## Summary
+
+- **Fee per transaction**: 0.08%
+- **Round trip fee**: 0.16%
+- **Includes**: Trading (0.06%) + Funding (0.02%)
+- **Simple**: One fee, no complex calculations
+- **Realistic**: Based on Blofin DPI trading rates
+
+All backtests now automatically include these fees in profitability calculations.

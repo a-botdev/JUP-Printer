@@ -95,19 +95,19 @@ def run_single_backtest(
 ) -> dict:
     """Run a single backtest and return results."""
     try:
-        # Use Bybit/Blofin fee structure:
-        # - Maker: 0.01% (1 bps)
-        # - Taker: 0.06% (6 bps) - default (assumes market orders)
-        # - Funding: 0.01% per 8 hours (1 bps) - typical for positions < 24h
+        # Simplified fee structure: 0.08% per transaction
+        # Includes:
+        # - Trading fee: 0.06% (taker/market order on Blofin)
+        # - Funding fee: 0.02% (assumes ~16 hour max hold = 2 funding periods)
+        # Total: 0.08% per buy or sell transaction
+        # Round trip: 0.16% total (0.08% entry + 0.08% exit)
         engine = BacktestEngine(
             df,
             initial_capital=capital,
             leverage=leverage,
             max_position_size=max_position_size,
             time_period=time_period,
-            taker_fee_bps=6.0,  # 0.06% taker fee (Bybit/Blofin)
-            maker_fee_bps=1.0,  # 0.01% maker fee (Bybit/Blofin)
-            funding_fee_bps_per_8h=1.0  # 0.01% per 8 hours funding fee
+            fee_bps=8.0  # 0.08% per transaction (includes trading + funding)
         )
         
         engine.run(quad_stoch_atr_trail_strategy, params, show_progress=False)
