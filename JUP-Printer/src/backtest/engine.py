@@ -44,6 +44,8 @@ class Position:
     trailing_stop: Optional[float] = None
     trailing_take_profit: Optional[float] = None
     trailing_activation_price: Optional[float] = None  # Price that activates trailing
+    stop_loss: Optional[float] = None  # Fixed stop loss price
+    take_profit: Optional[float] = None  # Fixed take profit price
     scale_count: int = 0  # Number of times we've scaled into the position
     initial_position_size: float = 0.0  # Size of first entry for scaling calculations
 
@@ -251,6 +253,9 @@ class BacktestEngine:
         self.position.quantity = quantity
         self.position.initial_position_size = notional / self.leverage  # Store base size
         self.position.scale_count = 0
+        self.position.stop_loss = None  # Will be set by strategy
+        self.position.take_profit = None  # Will be set by strategy
+        self.position.trailing_stop = None  # Will be set by strategy
         self.capital -= total_cost
         
         return True
@@ -327,6 +332,9 @@ class BacktestEngine:
         self.position.quantity = quantity
         self.position.initial_position_size = notional / self.leverage  # Store base size
         self.position.scale_count = 0
+        self.position.stop_loss = None  # Will be set by strategy
+        self.position.take_profit = None  # Will be set by strategy
+        self.position.trailing_stop = None  # Will be set by strategy
         self.capital -= fee  # Only pay fee, not the notional (we're borrowing)
         
         return True
@@ -562,6 +570,34 @@ class BacktestEngine:
                 return limit_price
         return None
     
+    def _set_stop_loss(self, stop_loss_price: float) -> None:
+        """Set fixed stop loss price."""
+        if self.position.side == PositionSide.FLAT:
+            return
+        
+        if self.position.side == PositionSide.LONG:
+            # Long: stop loss must be below entry price
+            if stop_loss_price < self.position.entry_price:
+                self.position.stop_loss = stop_loss_price
+        else:  # SHORT
+            # Short: stop loss must be above entry price
+            if stop_loss_price > self.position.entry_price:
+                self.position.stop_loss = stop_loss_price
+    
+    def _set_take_profit(self, take_profit_price: float) -> None:
+        """Set fixed take profit price."""
+        if self.position.side == PositionSide.FLAT:
+            return
+        
+        if self.position.side == PositionSide.LONG:
+            # Long: take profit must be above entry price
+            if take_profit_price > self.position.entry_price:
+                self.position.take_profit = take_profit_price
+        else:  # SHORT
+            # Short: take profit must be below entry price
+            if take_profit_price < self.position.entry_price:
+                self.position.take_profit = take_profit_price
+    
     def _update_trailing_stop(
         self,
         close: float,
@@ -623,22 +659,84 @@ class BacktestEngine:
                 else:
                     self.position.trailing_stop = new_trail
     
+    def _check_liquidation(self, current_price: float) -> bool:
+        """
+        Check if position should be liquidated due to excessive loss.
+        
+        For leverage, liquidation typically occurs when:
+        - Long: price drops to entry_price * (1 - 1/leverage) = entry_price * (leverage-1)/leverage
+        - Short: price rises to entry_price * (1 + 1/leverage) = entry_price * (leverage+1)/leverage
+        
+        More conservatively, we liquidate when unrealized loss exceeds maintenance margin.
+        For 5x leverage, maintenance margin is typically ~20% (1/leverage), so we liquidate at ~80% loss.
+        """
+        if self.position.side == PositionSide.FLAT:
+            return False
+        
+        if self.leverage <= 1.0:
+            return False  # No liquidation risk without leverage
+        
+        # Calculate liquidation threshold (conservative: 90% of maintenance margin)
+        # For 5x leverage: maintenance = 20%, liquidation at ~18% loss
+        liquidation_threshold_pct = (1.0 / self.leverage) * 0.9
+        
+        if self.position.side == PositionSide.LONG:
+            # Long liquidation: price drops too much
+            loss_pct = (self.position.entry_price - current_price) / self.position.entry_price
+            if loss_pct >= liquidation_threshold_pct:
+                return True
+        else:  # SHORT
+            # Short liquidation: price rises too much
+            loss_pct = (current_price - self.position.entry_price) / self.position.entry_price
+            if loss_pct >= liquidation_threshold_pct:
+                return True
+        
+        return False
+    
     def _check_stops(self, high: float, low: float, timestamp: pd.Timestamp) -> Optional[str]:
         """
-        Check if stop loss or trailing stop would trigger.
+        Check if stop loss, take profit, or trailing stop would trigger.
         Returns exit reason if triggered, None otherwise.
         
-        Conservative: if both TP and SL could hit, use worst-case.
+        Priority order:
+        1. Liquidation (highest priority)
+        2. Stop loss (fixed)
+        3. Take profit (fixed)
+        4. Trailing stop
+        
+        Conservative: if both TP and SL could hit in same candle, use worst-case (SL).
         """
         if self.position.side == PositionSide.FLAT:
             return None
         
+        # Check liquidation first (highest priority)
+        if self._check_liquidation(low if self.position.side == PositionSide.LONG else high):
+            return "liquidation"
+        
         if self.position.side == PositionSide.LONG:
-            # Check trailing stop
+            # Long position checks
+            # Check fixed stop loss first (worst case)
+            if self.position.stop_loss is not None and low <= self.position.stop_loss:
+                return "stop_loss"
+            
+            # Check fixed take profit
+            if self.position.take_profit is not None and high >= self.position.take_profit:
+                return "take_profit"
+            
+            # Check trailing stop (lowest priority)
             if self.position.trailing_stop is not None and low <= self.position.trailing_stop:
                 return "trailing_stop"
         else:  # SHORT
-            # Check trailing stop
+            # Short position checks
+            # Check fixed stop loss first (worst case)
+            if self.position.stop_loss is not None and high >= self.position.stop_loss:
+                return "stop_loss"
+            
+            # Check fixed take profit
+            if self.position.take_profit is not None and low <= self.position.take_profit:
+                return "take_profit"
+            
+            # Check trailing stop (lowest priority)
             if self.position.trailing_stop is not None and high >= self.position.trailing_stop:
                 return "trailing_stop"
         
@@ -749,41 +847,55 @@ class BacktestEngine:
             timestamp = self.data_index[idx]
             row = RowProxy(self, idx)
             
-            # Update equity curve (accounting for leverage)
+            # Update equity curve (accounting for leverage and liquidation)
             current_equity = self.capital
             if self.position.side != PositionSide.FLAT:
-                # Validate position values
-                if (np.isfinite(self.position.quantity) and self.position.quantity > 0 and
-                    np.isfinite(self.position.entry_price) and self.position.entry_price > 0 and
-                    np.isfinite(self.data_close[idx]) and self.data_close[idx] > 0):
-                    
-                    if self.position.side == PositionSide.LONG:
-                        # Long: current value of position + remaining capital
-                        position_value = self.position.quantity * self.data_close[idx]
-                        initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
-                        unrealized_pnl = (position_value - (self.position.quantity * self.position.entry_price)) * self.leverage
-                        if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
-                            current_equity += initial_cost + unrealized_pnl
-                    else:  # SHORT
-                        # Short: profit/loss from price movement + remaining capital
-                        initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
-                        unrealized_pnl = (self.position.quantity * (self.position.entry_price - self.data_close[idx])) * self.leverage
-                        if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
-                            current_equity += initial_cost + unrealized_pnl
+                # Check for liquidation first
+                if self._check_liquidation(self.data_close[idx]):
+                    # Position is liquidated - equity drops to near zero (only remaining capital)
+                    current_equity = self.capital * 0.01  # Assume 99% loss on liquidation
+                else:
+                    # Validate position values
+                    if (np.isfinite(self.position.quantity) and self.position.quantity > 0 and
+                        np.isfinite(self.position.entry_price) and self.position.entry_price > 0 and
+                        np.isfinite(self.data_close[idx]) and self.data_close[idx] > 0):
+                        
+                        if self.position.side == PositionSide.LONG:
+                            # Long: current value of position + remaining capital
+                            position_value = self.position.quantity * self.data_close[idx]
+                            initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                            unrealized_pnl = (position_value - (self.position.quantity * self.position.entry_price)) * self.leverage
+                            if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
+                                current_equity += initial_cost + unrealized_pnl
+                        else:  # SHORT
+                            # Short: profit/loss from price movement + remaining capital
+                            initial_cost = (self.position.quantity * self.position.entry_price) / self.leverage
+                            unrealized_pnl = (self.position.quantity * (self.position.entry_price - self.data_close[idx])) * self.leverage
+                            if np.isfinite(unrealized_pnl) and np.isfinite(initial_cost):
+                                current_equity += initial_cost + unrealized_pnl
             
-            # Ensure equity is finite
-            if np.isfinite(current_equity):
+            # Ensure equity is finite and non-negative
+            if np.isfinite(current_equity) and current_equity >= 0:
                 self.equity_curve[idx] = current_equity
             else:
-                self.equity_curve[idx] = self.capital  # Fallback to capital only
+                self.equity_curve[idx] = max(0, self.capital)  # Fallback to capital (non-negative)
             
-            # Check for exits first (stops)
+            # Check for exits first (stops, TP, SL, liquidation)
             exit_reason = self._check_stops(self.data_high[idx], self.data_low[idx], timestamp)
             if exit_reason:
-                exit_price = (
-                    self.position.trailing_stop if self.position.trailing_stop is not None
-                    else self.data_close[idx]
-                )
+                # Determine exit price based on exit reason
+                if exit_reason == "liquidation":
+                    # Liquidation: use worst price in candle
+                    exit_price = self.data_low[idx] if self.position.side == PositionSide.LONG else self.data_high[idx]
+                elif exit_reason == "stop_loss" and self.position.stop_loss is not None:
+                    exit_price = self.position.stop_loss
+                elif exit_reason == "take_profit" and self.position.take_profit is not None:
+                    exit_price = self.position.take_profit
+                elif exit_reason == "trailing_stop" and self.position.trailing_stop is not None:
+                    exit_price = self.position.trailing_stop
+                else:
+                    exit_price = self.data_close[idx]
+                
                 self._exit_position(exit_price, timestamp, exit_reason)
                 continue
             
@@ -799,6 +911,7 @@ class BacktestEngine:
         # Calculate results
         result = BacktestResult()
         result.trades = self.trades
+        # Convert numpy array to pandas Series for proper methods
         result.equity_curve = pd.Series(self.equity_curve, index=self.data_index)
         result.total_trades = len(self.trades)
         

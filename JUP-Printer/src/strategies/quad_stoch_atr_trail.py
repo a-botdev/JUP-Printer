@@ -32,6 +32,11 @@ def quad_stoch_atr_trail_strategy(
     atr_mult = params.get('atr_mult', 3.0)
     activation_threshold_pct = params.get('activation_threshold_pct', None)
     
+    # Take profit and stop loss parameters
+    stop_loss_pct = params.get('stop_loss_pct', None)  # Stop loss as % of entry price
+    take_profit_pct = params.get('take_profit_pct', None)  # Take profit as % of entry price
+    use_trailing_stop = params.get('use_trailing_stop', True)  # Whether to use trailing stop
+    
     # Get indicator values
     stoch1_col = f'stoch_k_{stoch_k1}'
     stoch2_col = f'stoch_k_{stoch_k2}'
@@ -55,12 +60,14 @@ def quad_stoch_atr_trail_strategy(
     
     # Update trailing stop if in position
     if engine.position.side != PositionSide.FLAT:
-        engine._update_trailing_stop(
-            row['close'],
-            atr_value,
-            atr_mult,
-            activation_threshold_pct
-        )
+        # Update trailing stop if enabled
+        if use_trailing_stop:
+            engine._update_trailing_stop(
+                row['close'],
+                atr_value,
+                atr_mult,
+                activation_threshold_pct
+            )
         return
     
     # Entry signals
@@ -74,22 +81,44 @@ def quad_stoch_atr_trail_strategy(
     
     # Enter long on quad oversold
     if quad_oversold:
-        engine._enter_long(
+        if engine._enter_long(
             row['close'], 
             row.name,
             position_size_usd=initial_position_size_usd
-        )
-        # Initialize trailing stop
-        engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
+        ):
+            # Set stop loss if specified
+            if stop_loss_pct is not None:
+                stop_loss_price = row['close'] * (1 - stop_loss_pct / 100.0)
+                engine._set_stop_loss(stop_loss_price)
+            
+            # Set take profit if specified
+            if take_profit_pct is not None:
+                take_profit_price = row['close'] * (1 + take_profit_pct / 100.0)
+                engine._set_take_profit(take_profit_price)
+            
+            # Initialize trailing stop if enabled
+            if use_trailing_stop:
+                engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
     
     # Enter short on quad overbought
     elif quad_overbought:
-        engine._enter_short(
+        if engine._enter_short(
             row['close'], 
             row.name,
             position_size_usd=initial_position_size_usd
-        )
-        # Initialize trailing stop
-        engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
+        ):
+            # Set stop loss if specified
+            if stop_loss_pct is not None:
+                stop_loss_price = row['close'] * (1 + stop_loss_pct / 100.0)
+                engine._set_stop_loss(stop_loss_price)
+            
+            # Set take profit if specified
+            if take_profit_pct is not None:
+                take_profit_price = row['close'] * (1 - take_profit_pct / 100.0)
+                engine._set_take_profit(take_profit_price)
+            
+            # Initialize trailing stop if enabled
+            if use_trailing_stop:
+                engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
 
 
