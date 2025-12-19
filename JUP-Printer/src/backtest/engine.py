@@ -79,12 +79,13 @@ class BacktestEngine:
         self,
         data: pd.DataFrame,
         initial_capital: float = 10000.0,
-        fee_bps: float = 4.0,  # 0.04% = 4 basis points
+        fee_bps: float = None,  # Default: Bybit/Blofin rates
         maker_fee_bps: Optional[float] = None,
         taker_fee_bps: Optional[float] = None,
         leverage: float = 1.0,  # Leverage multiplier (1.0 = no leverage)
         max_position_size: Optional[float] = None,  # Max position size in dollars
-        time_period: Optional[str] = None  # Filter: '1m', '2m', '3m', '6m', 'full'
+        time_period: Optional[str] = None,  # Filter: '1m', '2m', '3m', '6m', 'full'
+        funding_fee_bps_per_8h: Optional[float] = None  # Funding fee per 8 hours (default: 1 bps = 0.01%)
     ):
         """
         Initialize backtest engine.
@@ -92,12 +93,13 @@ class BacktestEngine:
         Args:
             data: DataFrame with OHLCV data and indicators
             initial_capital: Starting capital
-            fee_bps: Fixed fee in basis points (if maker/taker not specified)
-            maker_fee_bps: Maker fee in basis points (optional)
-            taker_fee_bps: Taker fee in basis points (optional)
+            fee_bps: Fixed fee in basis points (if maker/taker not specified, default: 6 bps = Bybit taker)
+            maker_fee_bps: Maker fee in basis points (default: 1 bps = 0.01% for Bybit/Blofin)
+            taker_fee_bps: Taker fee in basis points (default: 6 bps = 0.06% for Bybit/Blofin)
             leverage: Leverage multiplier (1.0 = no leverage, 5.0 = 5x leverage)
             max_position_size: Maximum position size in dollars (None = no limit)
             time_period: Filter data by time period ('1m', '2m', '3m', '6m', 'full' or None)
+            funding_fee_bps_per_8h: Funding fee per 8 hours in basis points (default: 1 bps = 0.01%)
         """
         # Filter data by time period if specified
         if time_period and time_period != 'full':
@@ -109,14 +111,23 @@ class BacktestEngine:
         self.leverage = leverage
         self.max_position_size = max_position_size
         
-        # Fee handling
+        # Fee handling - Default to Bybit/Blofin rates
+        # Bybit/Blofin perpetual futures fees:
+        # - Maker: 0.01% (1 bps) for VIP0
+        # - Taker: 0.06% (6 bps) for VIP0
         if maker_fee_bps is not None and taker_fee_bps is not None:
             self.maker_fee_bps = maker_fee_bps
             self.taker_fee_bps = taker_fee_bps
             self.use_maker_taker = True
         else:
-            self.fee_bps = fee_bps
+            # Default to taker fee if not specified (conservative - assumes market orders)
+            self.fee_bps = fee_bps if fee_bps is not None else 6.0  # 0.06% = Bybit/Blofin taker fee
             self.use_maker_taker = False
+        
+        # Funding fee (borrowing cost for leveraged positions)
+        # Default: 1 bps per 8 hours = 0.01% per 8 hours
+        # For positions held < 24 hours: typically 0.03-0.09% total (3 funding periods max)
+        self.funding_fee_bps_per_8h = funding_fee_bps_per_8h if funding_fee_bps_per_8h is not None else 1.0
         
         self.position = Position()
         self.trades: List[Trade] = []
@@ -172,12 +183,51 @@ class BacktestEngine:
         return filtered
     
     def _calculate_fee(self, notional: float, is_maker: bool = False) -> float:
-        """Calculate trading fee."""
+        """Calculate trading fee (entry/exit fee)."""
         if self.use_maker_taker:
             fee_bps = self.maker_fee_bps if is_maker else self.taker_fee_bps
         else:
             fee_bps = self.fee_bps
         return notional * (fee_bps / 10000.0)
+    
+    def _calculate_funding_fee(self, notional: float, entry_time: pd.Timestamp, exit_time: pd.Timestamp) -> float:
+        """
+        Calculate funding fee (borrowing cost) for leveraged positions.
+        
+        Funding fees are charged every 8 hours. For positions held < 24 hours:
+        - 0-8 hours: 1 funding period
+        - 8-16 hours: 2 funding periods
+        - 16-24 hours: 3 funding periods
+        
+        Args:
+            notional: Position notional value
+            entry_time: Position entry timestamp
+            exit_time: Position exit timestamp
+        
+        Returns:
+            Total funding fee in USD
+        """
+        if self.leverage <= 1.0:
+            return 0.0  # No funding fee without leverage
+        
+        # Calculate hours held
+        time_diff = exit_time - entry_time
+        hours_held = time_diff.total_seconds() / 3600.0
+        
+        # Funding fees are charged every 8 hours
+        # Count how many 8-hour periods the position was held
+        funding_periods = int(hours_held / 8.0)
+        
+        # For positions held < 8 hours, still charge 1 period (conservative)
+        if funding_periods == 0 and hours_held > 0:
+            funding_periods = 1
+        
+        # Calculate total funding fee
+        # Funding fee is applied to notional value (leveraged position size)
+        fee_per_period = notional * (self.funding_fee_bps_per_8h / 10000.0)
+        total_funding_fee = fee_per_period * funding_periods
+        
+        return total_funding_fee
     
     def _enter_long(
         self, 
@@ -241,8 +291,8 @@ class BacktestEngine:
         
         # Check if we have enough capital (considering leverage)
         required_capital = notional / self.leverage
-        fee = self._calculate_fee(notional)
-        total_cost = required_capital + fee
+        trading_fee = self._calculate_fee(notional)  # Entry trading fee
+        total_cost = required_capital + trading_fee
         
         if total_cost > self.capital or not np.isfinite(total_cost):
             return False
@@ -256,7 +306,7 @@ class BacktestEngine:
         self.position.stop_loss = None  # Will be set by strategy
         self.position.take_profit = None  # Will be set by strategy
         self.position.trailing_stop = None  # Will be set by strategy
-        self.capital -= total_cost
+        self.capital -= total_cost  # Pay entry fee and capital requirement
         
         return True
     
@@ -321,9 +371,9 @@ class BacktestEngine:
             return False
         
         # Check if we have enough capital (considering leverage)
-        fee = self._calculate_fee(notional)
+        trading_fee = self._calculate_fee(notional)  # Entry trading fee
         
-        if fee > self.capital or not np.isfinite(fee):
+        if trading_fee > self.capital or not np.isfinite(trading_fee):
             return False
         
         self.position.side = PositionSide.SHORT
@@ -335,7 +385,7 @@ class BacktestEngine:
         self.position.stop_loss = None  # Will be set by strategy
         self.position.take_profit = None  # Will be set by strategy
         self.position.trailing_stop = None  # Will be set by strategy
-        self.capital -= fee  # Only pay fee, not the notional (we're borrowing)
+        self.capital -= trading_fee  # Only pay entry fee (we're borrowing the position)
         
         return True
     
@@ -501,27 +551,41 @@ class BacktestEngine:
         if not np.isfinite(notional):
             return False
         
-        fee = self._calculate_fee(notional)
-        if not np.isfinite(fee):
+        # Calculate trading fee (entry/exit)
+        trading_fee = self._calculate_fee(notional)
+        if not np.isfinite(trading_fee):
             return False
+        
+        # Calculate funding fee (borrowing cost for leveraged positions)
+        funding_fee = self._calculate_funding_fee(
+            self.position.quantity * self.position.entry_price,  # Use entry notional
+            self.position.entry_time,
+            timestamp
+        )
+        
+        total_fee = trading_fee + funding_fee
         
         if self.position.side == PositionSide.LONG:
             # Long exit: sell
-            proceeds = notional - fee
+            proceeds = notional - trading_fee  # Only trading fee on exit
             if not np.isfinite(proceeds):
                 return False
             # Add back the leveraged capital we used
             self.capital += proceeds + (self.position.quantity * self.position.entry_price / self.leverage)
-            pnl = proceeds - (self.position.quantity * self.position.entry_price)
+            # Subtract funding fee from capital
+            self.capital -= funding_fee
+            pnl = proceeds - (self.position.quantity * self.position.entry_price) - funding_fee
         else:  # SHORT
             # Short exit: buy back
-            cost = notional + fee
+            cost = notional + trading_fee  # Only trading fee on exit
             if not np.isfinite(cost):
                 return False
             # For shorts, we get back the initial capital we put up
             initial_capital_used = (self.position.quantity * self.position.entry_price) / self.leverage
             self.capital += initial_capital_used - cost
-            pnl = (self.position.quantity * self.position.entry_price) - cost
+            # Subtract funding fee from capital
+            self.capital -= funding_fee
+            pnl = (self.position.quantity * self.position.entry_price) - cost - funding_fee
         
         # Validate PnL before calculating percentage
         if not np.isfinite(pnl):
@@ -533,7 +597,7 @@ class BacktestEngine:
         else:
             pnl_pct = 0.0
         
-        # Record trade
+        # Record trade (include both trading and funding fees)
         trade = Trade(
             entry_time=self.position.entry_time,
             exit_time=timestamp,
@@ -543,7 +607,7 @@ class BacktestEngine:
             quantity=self.position.quantity,
             pnl=pnl,
             pnl_pct=pnl_pct,
-            fee_paid=fee,
+            fee_paid=total_fee,  # Total fee (trading + funding)
             exit_reason=reason
         )
         self.trades.append(trade)
