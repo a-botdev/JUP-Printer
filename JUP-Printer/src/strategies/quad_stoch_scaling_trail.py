@@ -37,10 +37,12 @@ def quad_stoch_scaling_trail_strategy(
     activation_threshold_pct = params.get('activation_threshold_pct', None)
     
     # Scaling ladder parameters
-    scale_levels = params.get('scale_levels', [0.02, 0.04, 0.06, 0.08, 0.10])  # 2%, 4%, 6%, 8%, 10%
+    scale_levels = params.get('scale_levels', [0.02, 0.04, 0.06, 0.08, 0.10])  # 2%, 4%, 6%, 8%, 10% move against
     initial_limit_offset = params.get('initial_limit_offset', 0.05)  # 0.05%
     scale_limit_offsets = params.get('scale_limit_offsets', [0.10, 0.15, 0.20, 0.25, 0.30])  # 0.1% to 0.3%
     max_scales = params.get('max_scales', 5)
+    scale_multiplier = params.get('scale_multiplier', 1.5)  # Each scale is 50% larger (1.5x)
+    initial_position_size_usd = params.get('initial_position_size_usd', None)  # Initial position size in USD
     
     # Get indicator values
     stoch1_col = f'stoch_k_{stoch_k1}'
@@ -73,38 +75,36 @@ def quad_stoch_scaling_trail_strategy(
         )
         
         # Check for scaling ladder entries
-        # For now, we'll use market orders for scaling (simplified)
-        # In a full implementation, you'd track pending limit orders
+        # Scale in when price moves against us by the specified percentage thresholds
         current_price = row['close']
         entry_price = engine.position.entry_price
+        scale_count = engine.position.scale_count
         
         if engine.position.side == PositionSide.LONG:
-            # Check if price moved against us enough to trigger a scale-in
+            # Check if price moved against us (down) enough to trigger a scale-in
             move_against_pct = ((entry_price - current_price) / entry_price) * 100
             
-            # Find which scale level we should be at
-            scale_count = getattr(engine.position, 'scale_count', 0)
+            # Check if we've hit the next scale level
             if scale_count < max_scales and scale_count < len(scale_levels):
                 target_level = scale_levels[scale_count]
                 if move_against_pct >= target_level:
-                    # Add to position (scale in)
-                    additional_qty = engine.position.quantity * 0.5  # Add 50% more
-                    if engine._add_to_long(current_price, additional_qty):
-                        engine.position.scale_count = scale_count + 1
+                    # Add to position (scale in) - engine will calculate size based on scale_multiplier
+                    if engine._add_to_long(current_price, scale_multiplier=scale_multiplier):
+                        # Scale count is incremented by engine
+                        pass
         
         elif engine.position.side == PositionSide.SHORT:
-            # Check if price moved against us enough to trigger a scale-in
+            # Check if price moved against us (up) enough to trigger a scale-in
             move_against_pct = ((current_price - entry_price) / entry_price) * 100
             
-            # Find which scale level we should be at
-            scale_count = getattr(engine.position, 'scale_count', 0)
+            # Check if we've hit the next scale level
             if scale_count < max_scales and scale_count < len(scale_levels):
                 target_level = scale_levels[scale_count]
                 if move_against_pct >= target_level:
-                    # Add to position (scale in)
-                    additional_qty = engine.position.quantity * 0.5  # Add 50% more
-                    if engine._add_to_short(current_price, additional_qty):
-                        engine.position.scale_count = scale_count + 1
+                    # Add to position (scale in) - engine will calculate size based on scale_multiplier
+                    if engine._add_to_short(current_price, scale_multiplier=scale_multiplier):
+                        # Scale count is incremented by engine
+                        pass
         
         return
     
@@ -116,15 +116,21 @@ def quad_stoch_scaling_trail_strategy(
     
     # Enter long on quad oversold
     if quad_oversold:
-        engine._enter_long(row['close'], row.name)
-        # Initialize trailing stop and scale count
+        engine._enter_long(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
+        # Initialize trailing stop (scale_count initialized by engine)
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
-        engine.position.scale_count = 0
     
     # Enter short on quad overbought
     elif quad_overbought:
-        engine._enter_short(row['close'], row.name)
-        # Initialize trailing stop and scale count
+        engine._enter_short(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
+        # Initialize trailing stop (scale_count initialized by engine)
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
-        engine.position.scale_count = 0
 

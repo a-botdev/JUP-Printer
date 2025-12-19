@@ -98,13 +98,24 @@ def quad_divergence_trail_strategy(
     quad_overbought = (stoch1 > overbought and stoch2 > overbought and 
                        stoch3 > overbought and stoch4 > overbought)
     
+    # Optional initial position size
+    initial_position_size_usd = params.get('initial_position_size_usd', None)
+    
     # Enter long: quad oversold + bullish divergence
     if quad_oversold and current_divergence == 1:
-        engine._enter_long(row['close'], row.name)
+        engine._enter_long(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
     
     # Enter short: quad overbought + bearish divergence
     elif quad_overbought and current_divergence == -1:
-        engine._enter_short(row['close'], row.name)
+        engine._enter_short(
+            row['close'], 
+            row.name,
+            position_size_usd=initial_position_size_usd
+        )
         engine._update_trailing_stop(row['close'], atr_value, atr_mult, activation_threshold_pct)
 

@@ -40,9 +40,12 @@ STRATEGIES = {
 }
 
 
-def generate_base_params() -> Dict[str, Any]:
+def generate_base_params(
+    leverage: Optional[float] = None,
+    max_position_size: Optional[float] = None
+) -> Dict[str, Any]:
     """Generate base parameters common to all strategies."""
-    return {
+    params = {
         'stoch_k1': random.randint(5, 14),
         'stoch_k2': random.randint(30, 90),
         'stoch_k3': random.randint(150, 450),
@@ -53,19 +56,39 @@ def generate_base_params() -> Dict[str, Any]:
         'atr_mult': random.uniform(2.0, 10.0),
         'activation_threshold_pct': random.choice([None, random.uniform(0.2, 2.0)])
     }
+    
+    # Add leverage and position sizing if provided
+    if leverage is not None:
+        params['leverage'] = leverage
+    else:
+        params['leverage'] = random.choice([1.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+    
+    if max_position_size is not None:
+        params['max_position_size'] = max_position_size
+    else:
+        # Randomize between 100-300 USD
+        params['max_position_size'] = random.uniform(100.0, 300.0)
+    
+    return params
 
 
-def generate_params_for_strategy(strategy_type: str) -> Dict[str, Any]:
+def generate_params_for_strategy(
+    strategy_type: str,
+    leverage: Optional[float] = None,
+    max_position_size: Optional[float] = None
+) -> Dict[str, Any]:
     """
     Generate strategy-specific parameters.
     
     Args:
         strategy_type: 'basic', 'scaling', or 'divergence'
+        leverage: Leverage multiplier (if None, randomized)
+        max_position_size: Max position size in USD (if None, randomized)
     
     Returns:
         Dictionary of parameters for the strategy
     """
-    params = generate_base_params()
+    params = generate_base_params(leverage=leverage, max_position_size=max_position_size)
     
     if strategy_type == 'basic':
         # Basic strategy - no additional params needed
@@ -94,6 +117,8 @@ def generate_params_for_strategy(strategy_type: str) -> Dict[str, Any]:
         params['max_scales'] = max_scales
         params['scale_limit_offsets'] = scale_limit_offsets
         params['initial_limit_offset'] = random.uniform(0.01, 0.10)
+        params['scale_multiplier'] = random.uniform(1.3, 1.7)  # 30-70% increase per scale
+        params['initial_position_size_usd'] = random.uniform(50.0, 200.0)  # Initial position size
     
     elif strategy_type == 'divergence':
         # Divergence strategy - add divergence lookback
@@ -169,7 +194,10 @@ def run_multi_strategy_search(
     fee_bps: float = 4.0,
     output_path: str = "results/random_search_results.json",
     export_csv: bool = True,
-    sample_ratio: Optional[float] = None
+    sample_ratio: Optional[float] = None,
+    leverage: Optional[float] = None,
+    max_position_size: Optional[float] = None,
+    time_period: Optional[str] = None
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Run random search over parameter space for multiple strategy types.
@@ -186,6 +214,9 @@ def run_multi_strategy_search(
         export_csv: Whether to export CSV version
         sample_ratio: Sample ratio (0.0-1.0) to use subset of data for faster testing.
                      If None, uses full dataset. Samples by taking every Nth row.
+        leverage: Leverage multiplier (if None, will be randomized per trial)
+        max_position_size: Maximum position size in USD (if None, will be randomized per trial)
+        time_period: Time period filter ('1m', '2m', '3m', '6m', 'full' or None)
     
     Returns:
         Tuple of (results list, summary statistics dict)
@@ -260,11 +291,19 @@ def run_multi_strategy_search(
             trial_num += 1
             params = generate_params_for_strategy(strategy_type)
             
-            # Initialize engine
+            # Extract engine parameters
+            engine_leverage = params.pop('leverage', leverage if leverage is not None else 1.0)
+            engine_max_position = params.pop('max_position_size', max_position_size)
+            engine_time_period = params.pop('time_period', time_period)
+            
+            # Initialize engine with new features
             engine = BacktestEngine(
                 data=df,
                 initial_capital=initial_capital,
-                fee_bps=fee_bps
+                fee_bps=fee_bps,
+                leverage=engine_leverage,
+                max_position_size=engine_max_position,
+                time_period=engine_time_period
             )
             
             # Run backtest

@@ -122,6 +122,25 @@ Examples:
         help="Sample ratio (0.0-1.0) to use subset of data for faster testing. "
              "e.g., 0.1 = 10%% of data. Use for quick testing, full data for final validation."
     )
+    parser.add_argument(
+        "--leverage",
+        type=float,
+        default=None,
+        help="Leverage multiplier (e.g., 5.0 for 5x). If not specified, will be randomized per trial."
+    )
+    parser.add_argument(
+        "--max-position",
+        type=float,
+        default=None,
+        help="Maximum position size in USD (e.g., 200.0). If not specified, will be randomized per trial."
+    )
+    parser.add_argument(
+        "--time-period",
+        type=str,
+        choices=['1m', '2m', '3m', '6m', 'full'],
+        default=None,
+        help="Time period to test (1m=1 month, 2m=2 months, etc.). If not specified, uses full dataset."
+    )
     
     args = parser.parse_args()
     
@@ -175,7 +194,10 @@ Examples:
             fee_bps=args.fee_bps,
             output_path=args.output,
             export_csv=not args.no_csv,
-            sample_ratio=sample_ratio
+            sample_ratio=sample_ratio,
+            leverage=args.leverage,
+            max_position_size=args.max_position,
+            time_period=args.time_period
         )
         
         print(f"\n{'=' * 60}")
